@@ -250,6 +250,196 @@ def finalize_class_arm(arm, term, sess):
     return computed
 
 
+def refresh_finalized_class_arm_snapshots(class_arm_id, term, sess):
+    """Refresh existing finalized snapshots for one class/term/session.
+
+    Exact class_arm_id matches are authoritative, including inactive students
+    whose historical results belong to this class. For legacy rows whose
+    class_arm_id is NULL, infer membership only when the referenced student
+    currently belongs to this class arm and is active (the same safe fallback
+    used by the batch-result selection path).
+
+    This function never creates result rows, assigns a class association,
+    changes finalization metadata or commits. The caller owns the transaction.
+    """
+    if term is None or sess is None:
+        raise ValueError("A term and session are required to refresh finalized results.")
+    if class_arm_id is None:
+        raise ValueError("A class arm is required to refresh finalized results.")
+
+    # First collect snapshots with an explicit historical class association.
+    snapshots_by_id = {
+        result.id: result
+        for result in (
+            StudentTermResult.query
+            .filter_by(
+                class_arm_id=class_arm_id,
+                term_id=term.id,
+                session_id=sess.id,
+                status="finalized",
+            )
+            .order_by(StudentTermResult.id)
+            .with_for_update()
+            .all()
+        )
+    }
+
+    # Legacy fallback: a NULL class_arm_id is attributable to this class only
+    # when its student is currently active in this exact class arm. Do not
+    # mutate the NULL association; it remains NULL after refresh.
+    legacy_snapshots = (
+        StudentTermResult.query
+        .join(Student, StudentTermResult.student_id == Student.id)
+        .filter(
+            StudentTermResult.class_arm_id.is_(None),
+            StudentTermResult.term_id == term.id,
+            StudentTermResult.session_id == sess.id,
+            StudentTermResult.status == "finalized",
+            Student.class_arm_id == class_arm_id,
+            Student.is_active.is_(True),
+        )
+        .order_by(StudentTermResult.id)
+        .with_for_update()
+        .all()
+    )
+    for result in legacy_snapshots:
+        snapshots_by_id[result.id] = result
+
+    snapshots = sorted(snapshots_by_id.values(), key=lambda result: result.id)
+    if not snapshots:
+        # No finalized snapshot exists for this class/term/session. This is a
+        # normal case: teacher score entry must not finalize draft results.
+        return 0
+
+    student_ids = list(dict.fromkeys(result.student_id for result in snapshots))
+    # Preserve the same database ordering used by get_eligible_students() in
+    # finalize_class_arm(); subsequent metric sorting is stable for tied ranks.
+    students = (
+        Student.query.filter(Student.id.in_(student_ids))
+        .order_by(Student.full_name)
+        .all()
+    )
+    found_student_ids = {student.id for student in students}
+    missing_student_ids = sorted(set(student_ids) - found_student_ids)
+    if missing_student_ids:
+        raise ValueError(
+            "Finalized results reference missing students: "
+            + ", ".join(str(student_id) for student_id in missing_student_ids)
+        )
+
+    # Both explicit and safely inferred legacy snapshots are for this class arm,
+    # so use this class arm's current required-subject definition, as the
+    # existing finalization function does.
+    required_subjects = get_required_subjects_by_class_arm_id(class_arm_id)
+    if not required_subjects:
+        raise ValueError(
+            "The finalized class has no required subjects; "
+            "snapshots were not refreshed."
+        )
+
+    scores_by_student = get_scores_by_student(student_ids, term, sess)
+    grade_of = make_grade_lookup()
+
+    # Match finalize_class_arm(): missing required-subject scores count as zero;
+    # totals and averages are rounded to one decimal place.
+    term_values = {}
+    for student_id in student_ids:
+        scores = scores_by_student.get(student_id, {})
+        total = sum(
+            scores[cs.subject_id].subject_total
+            if cs.subject_id in scores else 0.0
+            for cs in required_subjects
+        )
+        total = round(total, 1)
+        average = round(total / len(required_subjects), 1)
+        grade_row = grade_of(average)
+        term_values[student_id] = {
+            "total": total,
+            "average": average,
+            "grade": grade_row.grade if grade_row else None,
+        }
+
+    # Third-term snapshots store the whole-session cumulative. Reuse the
+    # existing finalization rule: only prior finalized terms count; missing
+    # prior terms are excluded rather than treated as zero.
+    if term.order == 3:
+        term1 = Term.query.filter_by(session_id=sess.id, order=1).first()
+        term2 = Term.query.filter_by(session_id=sess.id, order=2).first()
+        prior1 = get_results_by_student(student_ids, term1, sess, status="finalized")
+        prior2 = get_results_by_student(student_ids, term2, sess, status="finalized")
+
+        snapshot_by_student = {result.student_id: result for result in snapshots}
+        rank_values = []
+        for student in students:
+            result = snapshot_by_student[student.id]
+            current = term_values[student.id]
+            prior_results = (prior1.get(result.student_id), prior2.get(result.student_id))
+            available_totals = [
+                prior.cumulative_total for prior in prior_results if prior is not None
+            ]
+            available_averages = [
+                prior.cumulative_average for prior in prior_results if prior is not None
+            ]
+            available_totals.append(current["total"])
+            available_averages.append(current["average"])
+
+            cumulative_total = round(sum(available_totals), 1)
+            cumulative_average = round(
+                sum(available_averages) / len(available_averages), 1
+            )
+            grade_row = grade_of(cumulative_average)
+            rank_values.append((
+                result,
+                student,
+                cumulative_total,
+                cumulative_average,
+                grade_row.grade if grade_row else None,
+            ))
+
+        # Students are already in the same database full_name order as
+        # get_eligible_students(); stable sorting preserves that tie order.
+        rank_values.sort(key=lambda row: row[3], reverse=True)
+        ranked = assign_positions([(row[1], row[3]) for row in rank_values])
+        positions = {student.id: position for student, position in ranked}
+
+        for result, _student, total, average, grade in rank_values:
+            result.cumulative_total = total
+            result.cumulative_average = average
+            result.overall_grade = grade
+            result.class_position = positions[result.student_id]
+    else:
+        snapshot_by_student = {result.student_id: result for result in snapshots}
+        rank_values = []
+        for student in students:
+            result = snapshot_by_student[student.id]
+            values = term_values[student.id]
+            rank_values.append((
+                result, student, values["total"], values["average"], values["grade"]
+            ))
+
+        # Students are already in the same database full_name order as
+        # get_eligible_students(); stable sorting preserves that tie order.
+        rank_values.sort(key=lambda row: row[2], reverse=True)
+        ranked = assign_positions([(row[1], row[2]) for row in rank_values])
+        positions = {student.id: position for student, position in ranked}
+
+        for result, _student, total, average, grade in rank_values:
+            result.cumulative_total = total
+            result.cumulative_average = average
+            result.overall_grade = grade
+            result.class_position = positions[result.student_id]
+
+    # Preserve class_arm_id (including NULL legacy values), remarks, status and
+    # finalized_at. Only calculated snapshot fields and positions are refreshed.
+    db.session.flush()
+    return len(snapshots)
+
+
+def get_required_subjects_by_class_arm_id(class_arm_id):
+    """Load the required subjects attached to a class arm."""
+    return ClassSubject.query.filter_by(class_arm_id=class_arm_id).all()
+
+
 # ---------------------------------------------------------------------------
 # §6 — shared context builder for the result document (admin + portal)
 # ---------------------------------------------------------------------------

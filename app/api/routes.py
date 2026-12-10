@@ -57,6 +57,7 @@ from app.services.results import (
     get_eligible_students,
     is_student_complete,
     finalize_class_arm,
+    refresh_finalized_class_arm_snapshots,
 )
 
 ALLOWED_LOGO_EXTENSIONS = {"png", "jpg", "jpeg"}  # no SVG — can carry embedded <script>, stored-XSS risk if the file URL is opened directly
@@ -1799,27 +1800,55 @@ def save_teacher_scores():
     if errors:
         return jsonify({"success": False, "message": "Some rows failed validation.", "errors": errors}), 400
 
-    # Step 4 — all rows valid, write them.
-    for row in parsed_rows:
-        score = Score.query.filter_by(
-            student_id=row["student_id"], subject_id=subject_id,
-            term_id=active_term.id, session_id=active_session.id,
-        ).first()
-        if not score:
-            score = Score(
+    # Step 4 — save scores and refresh matching finalized snapshots atomically.
+    # If the refresh fails, roll back the score writes as well.
+    try:
+        for row in parsed_rows:
+            score = Score.query.filter_by(
                 student_id=row["student_id"], subject_id=subject_id,
                 term_id=active_term.id, session_id=active_session.id,
+            ).first()
+            if not score:
+                score = Score(
+                    student_id=row["student_id"], subject_id=subject_id,
+                    term_id=active_term.id, session_id=active_session.id,
+                )
+                db.session.add(score)
+
+            score.ca1 = row["ca1"]
+            score.ca2 = row["ca2"]
+            score.ca3 = row["ca3"]
+            score.exam_score = row["exam_score"]
+            score.teacher_id = teacher_id
+            score.date_updated = datetime.utcnow()
+
+        # Ensure the refresh query sees the score values written above, while
+        # keeping all changes inside the same uncommitted transaction.
+        if parsed_rows:
+            db.session.flush()
+            refresh_finalized_class_arm_snapshots(
+                class_arm_id, active_term, active_session
             )
-            db.session.add(score)
 
-        score.ca1 = row["ca1"]
-        score.ca2 = row["ca2"]
-        score.ca3 = row["ca3"]
-        score.exam_score = row["exam_score"]
-        score.teacher_id = teacher_id
-        score.date_updated = datetime.utcnow()
-
-    db.session.commit()
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception(
+            "Teacher score save / finalized snapshot refresh failed "
+            "for class arm %s, subject %s, term %s, session %s, students %s",
+            class_arm_id,
+            subject_id,
+            active_term.id,
+            active_session.id,
+            [row["student_id"] for row in parsed_rows],
+        )
+        return jsonify({
+            "success": False,
+            "message": (
+                "Scores could not be saved safely. No changes were applied. "
+                "Please try again or contact an administrator."
+            ),
+        }), 500
 
     # Step 5 — return the freshly recalculated state, same shape as the GET.
     students = (
