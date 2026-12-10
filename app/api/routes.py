@@ -1918,19 +1918,25 @@ def _finalize_status_for_arm(arm, active_term, active_session):
     students = get_eligible_students(arm)
     total_students = len(students)
 
+    # Two bulk queries per class instead of two per student (N+1), which
+    # was timing out gunicorn workers on this page.
+    from app.services.results import get_scores_by_student, get_results_by_student
+    student_ids = [st.id for st in students]
+    scores_by_student = get_scores_by_student(student_ids, active_term, active_session)
+    results_by_student = get_results_by_student(student_ids, active_term, active_session)
+    required_subject_ids = {cs.subject_id for cs in required_subjects}
+
     complete_students = 0
     incomplete_names = []
     finalized_count = 0
     for student in students:
-        complete = is_student_complete(student, required_subjects, active_term, active_session)
-        if complete:
+        scored_ids = set(scores_by_student.get(student.id, {}))
+        if required_subject_ids.issubset(scored_ids):
             complete_students += 1
         else:
             incomplete_names.append(student.full_name)
 
-        result = StudentTermResult.query.filter_by(
-            student_id=student.id, term_id=active_term.id, session_id=active_session.id
-        ).first()
+        result = results_by_student.get(student.id)
         if result and result.status == "finalized":
             finalized_count += 1
 

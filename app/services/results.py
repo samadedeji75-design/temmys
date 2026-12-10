@@ -53,6 +53,54 @@ def is_student_complete(student, required_subjects, term, sess):
 
 
 # ---------------------------------------------------------------------------
+# Bulk loaders — one query per class instead of one (or more) per student.
+# The per-student versions above caused N+1 query storms that pushed the
+# Finalize Term page past gunicorn's 30s worker timeout on Railway.
+# ---------------------------------------------------------------------------
+
+def get_scores_by_student(student_ids, term, sess):
+    """{student_id: {subject_id: Score}} for every student in one query."""
+    out = {sid: {} for sid in student_ids}
+    if not student_ids:
+        return out
+    rows = Score.query.filter(
+        Score.student_id.in_(student_ids),
+        Score.term_id == term.id,
+        Score.session_id == sess.id,
+    ).all()
+    for sc in rows:
+        out.setdefault(sc.student_id, {})[sc.subject_id] = sc
+    return out
+
+
+def get_results_by_student(student_ids, term, sess, status=None):
+    """{student_id: StudentTermResult} in one query."""
+    if not student_ids or term is None:
+        return {}
+    q = StudentTermResult.query.filter(
+        StudentTermResult.student_id.in_(student_ids),
+        StudentTermResult.term_id == term.id,
+        StudentTermResult.session_id == sess.id,
+    )
+    if status:
+        q = q.filter(StudentTermResult.status == status)
+    return {r.student_id: r for r in q.all()}
+
+
+def make_grade_lookup():
+    """Loads the grading scale once; returns score -> GradingScale row or
+    None, matching GradingScale.get_grade (highest min_score <= score)."""
+    bands = GradingScale.query.order_by(GradingScale.min_score.desc()).all()
+
+    def lookup(score):
+        for band in bands:
+            if band.min_score <= score:
+                return band
+        return None
+    return lookup
+
+
+# ---------------------------------------------------------------------------
 # 3.4 — computing one student's totals
 # ---------------------------------------------------------------------------
 
@@ -121,30 +169,52 @@ def finalize_class_arm(arm, term, sess):
     """
     required_subjects = get_required_subjects(arm)
     students = get_eligible_students(arm)
+    student_ids = [st.id for st in students]
+
+    # Load everything up front: a few queries per class, not per student.
+    grade_of = make_grade_lookup()
+    scores_by_student = get_scores_by_student(student_ids, term, sess)
+    existing_results = get_results_by_student(student_ids, term, sess)
 
     computed = []
     for student in students:
-        total, average, grade = compute_student_totals(student, required_subjects, term, sess)
-        computed.append((student, total, average, grade))
+        scores = scores_by_student.get(student.id, {})
+        total = 0.0
+        for cs in required_subjects:
+            sc = scores.get(cs.subject_id)
+            total += sc.subject_total if sc else 0.0  # missing = 0
+        total = round(total, 1)
+        average = round(total / len(required_subjects), 1) if required_subjects else 0.0
+        grade_row = grade_of(average)
+        computed.append((student, total, average, grade_row.grade if grade_row else None))
+
+    def _write(student, cum_total, cum_average, grade, position):
+        result = existing_results.get(student.id)
+        if not result:
+            result = StudentTermResult(student_id=student.id, term_id=term.id, session_id=sess.id)
+            db.session.add(result)
+        result.class_arm_id = arm.id
+        result.cumulative_total = cum_total
+        result.cumulative_average = cum_average
+        result.overall_grade = grade
+        result.class_position = position
+        result.status = "finalized"
+        result.finalized_at = datetime.utcnow()
 
     if term.order == 3:
         term1 = Term.query.filter_by(session_id=sess.id, order=1).first()
         term2 = Term.query.filter_by(session_id=sess.id, order=2).first()
+        prior1_by_student = get_results_by_student(student_ids, term1, sess, status="finalized")
+        prior2_by_student = get_results_by_student(student_ids, term2, sess, status="finalized")
 
         session_rows = []  # (student, session_total, session_average, session_grade)
         for student, total, average, grade in computed:
             available_totals = []
             available_averages = []
-
-            prior1 = _get_finalized_result(student.id, term1, sess)
-            if prior1:
-                available_totals.append(prior1.cumulative_total)
-                available_averages.append(prior1.cumulative_average)
-
-            prior2 = _get_finalized_result(student.id, term2, sess)
-            if prior2:
-                available_totals.append(prior2.cumulative_total)
-                available_averages.append(prior2.cumulative_average)
+            for prior in (prior1_by_student.get(student.id), prior2_by_student.get(student.id)):
+                if prior:
+                    available_totals.append(prior.cumulative_total)
+                    available_averages.append(prior.cumulative_average)
 
             # This term's own just-computed figures always count.
             available_totals.append(total)
@@ -152,7 +222,7 @@ def finalize_class_arm(arm, term, sess):
 
             session_total = round(sum(available_totals), 1)
             session_average = round(sum(available_averages) / len(available_averages), 1)
-            session_grade_row = GradingScale.get_grade(session_average)
+            session_grade_row = grade_of(session_average)
             session_rows.append((
                 student, session_total, session_average,
                 session_grade_row.grade if session_grade_row else None,
@@ -160,44 +230,21 @@ def finalize_class_arm(arm, term, sess):
 
         session_rows.sort(key=lambda row: row[2], reverse=True)  # rank by session average
         ranked = assign_positions([(row[0], row[2]) for row in session_rows])
-        position_by_student = {s.id: pos for s, pos in ranked}
+        position_by_student = {st.id: pos for st, pos in ranked}
 
         for student, session_total, session_average, session_grade in session_rows:
-            result = StudentTermResult.query.filter_by(
-                student_id=student.id, term_id=term.id, session_id=sess.id
-            ).first()
-            if not result:
-                result = StudentTermResult(student_id=student.id, term_id=term.id, session_id=sess.id)
-                db.session.add(result)
-            result.class_arm_id = arm.id
-            result.cumulative_total = session_total
-            result.cumulative_average = session_average
-            result.overall_grade = session_grade
-            result.class_position = position_by_student[student.id]
-            result.status = "finalized"
-            result.finalized_at = datetime.utcnow()
+            _write(student, session_total, session_average, session_grade,
+                   position_by_student[student.id])
 
         db.session.commit()
         return computed
 
     computed.sort(key=lambda row: row[1], reverse=True)
     ranked = assign_positions([(row[0], row[1]) for row in computed])
-    position_by_student = {s.id: pos for s, pos in ranked}
+    position_by_student = {st.id: pos for st, pos in ranked}
 
     for student, total, average, grade in computed:
-        result = StudentTermResult.query.filter_by(
-            student_id=student.id, term_id=term.id, session_id=sess.id
-        ).first()
-        if not result:
-            result = StudentTermResult(student_id=student.id, term_id=term.id, session_id=sess.id)
-            db.session.add(result)
-        result.class_arm_id = arm.id
-        result.cumulative_total = total
-        result.cumulative_average = average
-        result.overall_grade = grade
-        result.class_position = position_by_student[student.id]
-        result.status = "finalized"
-        result.finalized_at = datetime.utcnow()
+        _write(student, total, average, grade, position_by_student[student.id])
 
     db.session.commit()
     return computed
