@@ -36,7 +36,8 @@ $(function () {
         const tr = document.createElement("tr");
 
         let statusBadge;
-        if (cls.isFinalized) statusBadge = `<span class="badge badge-success"><i class="bi bi-lock-fill"></i> Finalized</span>`;
+        if (cls.error) statusBadge = `<span class="badge badge-danger" title="">Error</span>`;
+        else if (cls.isFinalized) statusBadge = `<span class="badge badge-success"><i class="bi bi-lock-fill"></i> Finalized</span>`;
         else if (!cls.canFinalize) statusBadge = `<span class="badge badge-neutral">Not Ready</span>`;
         else if (pct >= 100) statusBadge = `<span class="badge badge-info">Ready</span>`;
         else if (pct === 0) statusBadge = `<span class="badge badge-neutral">Not Started</span>`;
@@ -55,7 +56,7 @@ $(function () {
 
         tr.innerHTML = `
           <td style="font-weight:600;">${cls.label}</td>
-          <td class="cell-muted">${cls.completeStudents} / ${cls.totalStudents} scores entered</td>
+          <td class="cell-muted">${cls.error ? "" : cls.completeStudents + " / " + cls.totalStudents + " scores entered"}</td>
           <td>
             <div class="progress-row">
               <div class="progress-track"><div class="progress-fill ${progressClass(pct)}" style="width:${pct}%;"></div></div>
@@ -65,6 +66,11 @@ $(function () {
           <td>${statusBadge}</td>
           <td>${actionCell}</td>
         `;
+        if (cls.error) {
+          const cell = tr.children[1];
+          cell.textContent = cls.error;
+          cell.style.color = "var(--color-danger)";
+        }
         finalizeTableBody.appendChild(tr);
       });
     }

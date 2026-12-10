@@ -1912,60 +1912,89 @@ def teacher_update_remark(result_id):
 # FINALIZATION / RESULTS
 # ---------------------------------------------------------------------------
 
+def _finalize_status_for_arm(arm, active_term, active_session):
+    required_subjects = get_required_subjects(arm)
+    required_subject_count = len(required_subjects)
+    students = get_eligible_students(arm)
+    total_students = len(students)
+
+    complete_students = 0
+    incomplete_names = []
+    finalized_count = 0
+    for student in students:
+        complete = is_student_complete(student, required_subjects, active_term, active_session)
+        if complete:
+            complete_students += 1
+        else:
+            incomplete_names.append(student.full_name)
+
+        result = StudentTermResult.query.filter_by(
+            student_id=student.id, term_id=active_term.id, session_id=active_session.id
+        ).first()
+        if result and result.status == "finalized":
+            finalized_count += 1
+
+    is_finalized = total_students > 0 and finalized_count == total_students
+    can_finalize = total_students > 0 and required_subject_count > 0
+
+    return {
+        "classArmId": arm.id,
+        "label": arm.display_name,
+        "totalStudents": total_students,
+        "completeStudents": complete_students,
+        "requiredSubjectCount": required_subject_count,
+        "isFinalized": is_finalized,
+        "canFinalize": can_finalize,
+        "incompleteStudentNames": [] if (is_finalized or complete_students == total_students) else incomplete_names,
+    }
+
+
 @api_bp.route("/finalize/status", methods=["GET"])
 @api_admin_required
 def finalize_status():
-    active_session, active_term = _get_active_term()
-    if not active_session or not active_term:
-        return jsonify({
-            "success": True,
-            "activeTerm": None,
-            "activeSession": None,
-            "classes": [],
-        })
+    try:
+        active_session, active_term = _get_active_term()
+        if not active_session or not active_term:
+            return jsonify({
+                "success": True,
+                "activeTerm": None,
+                "activeSession": None,
+                "classes": [],
+            })
 
-    arms = (
-        ClassArm.query.join(ClassLevel, ClassArm.class_level_id == ClassLevel.id)
-        .order_by(ClassLevel.order, ClassArm.name)
-        .all()
-    )
+        arms = (
+            ClassArm.query.join(ClassLevel, ClassArm.class_level_id == ClassLevel.id)
+            .order_by(ClassLevel.order, ClassArm.name)
+            .all()
+        )
+    except Exception as exc:
+        db.session.rollback()
+        current_app.logger.exception("Finalize status failed while loading classes")
+        return jsonify({
+            "success": False,
+            "message": "Could not load classes: %s: %s" % (type(exc).__name__, str(exc)[:300]),
+        }), 500
 
     classes = []
     for arm in arms:
-        required_subjects = get_required_subjects(arm)
-        required_subject_count = len(required_subjects)
-        students = get_eligible_students(arm)
-        total_students = len(students)
-
-        complete_students = 0
-        incomplete_names = []
-        finalized_count = 0
-        for student in students:
-            complete = is_student_complete(student, required_subjects, active_term, active_session)
-            if complete:
-                complete_students += 1
-            else:
-                incomplete_names.append(student.full_name)
-
-            result = StudentTermResult.query.filter_by(
-                student_id=student.id, term_id=active_term.id, session_id=active_session.id
-            ).first()
-            if result and result.status == "finalized":
-                finalized_count += 1
-
-        is_finalized = total_students > 0 and finalized_count == total_students
-        can_finalize = total_students > 0 and required_subject_count > 0
-
-        classes.append({
-            "classArmId": arm.id,
-            "label": arm.display_name,
-            "totalStudents": total_students,
-            "completeStudents": complete_students,
-            "requiredSubjectCount": required_subject_count,
-            "isFinalized": is_finalized,
-            "canFinalize": can_finalize,
-            "incompleteStudentNames": [] if (is_finalized or complete_students == total_students) else incomplete_names,
-        })
+        # One broken class must not blank the whole page, so each class is
+        # computed on its own and a failure is reported on that row only.
+        try:
+            classes.append(_finalize_status_for_arm(arm, active_term, active_session))
+        except Exception as exc:
+            db.session.rollback()
+            current_app.logger.exception("Finalize status failed for class arm %s", arm.id)
+            classes.append({
+                "classArmId": arm.id,
+                "label": "Class %s" % arm.id,
+                "totalStudents": 0,
+                "completeStudents": 0,
+                "requiredSubjectCount": 0,
+                "isFinalized": False,
+                "canFinalize": False,
+                "incompleteStudentNames": [],
+                "error": "%s: %s" % (type(exc).__name__, str(exc)[:300]),
+            })
 
     return jsonify({
         "success": True,
