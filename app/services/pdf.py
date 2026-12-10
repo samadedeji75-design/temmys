@@ -5,9 +5,9 @@ ReportLab PDF generation for the student result document (Phase 7), plus
 the student login-credentials export (added alongside the teacher-email
 feature).
 
-Built entirely on top of app.services.results.build_result_context() —
-this module does not independently re-query Score/ClassSubject/etc.
-Content must match shared/_result_document.html field-for-field.
+Single-student PDFs use app.services.results.build_result_context(). Batch
+PDFs use a batch-only bulk loader in this module to avoid N+1 queries while
+preserving the same report content as shared/_result_document.html.
 
 No QR code / verification feature (descoped, see PHASE_7_HANDOFF §1.2).
 No signature line (removed from the HTML in §1.1; not present here either).
@@ -32,7 +32,19 @@ from reportlab.platypus import (
     Image,
 )
 
-from app.models import SchoolConfig
+from sqlalchemy import func, tuple_
+from sqlalchemy.orm import joinedload
+
+from app.models import (
+    db,
+    SchoolConfig,
+    ClassArm,
+    ClassSubject,
+    Score,
+    GradingScale,
+    Student,
+    StudentTermResult,
+)
 from app.services.results import build_result_context
 
 
@@ -62,12 +74,13 @@ def _dash_if_none(value):
     return "—" if value is None else value
 
 
-def _build_result_flowables(result, school_config, ca_max, exam_max):
+def _build_result_flowables(result, school_config, ca_max, exam_max, context=None):
     """Returns the ReportLab flowables for one student's report page.
     Shared by build_single_result_pdf and build_batch_result_pdf so both
     outputs are pixel-identical for the same student."""
 
-    context = build_result_context(result)
+    if context is None:
+        context = build_result_context(result)
     student = context["student"]
     class_arm = context["class_arm"]
     term = context["term"]
@@ -239,16 +252,201 @@ def build_single_result_pdf(result):
     return buffer
 
 
+def _build_batch_result_contexts(results, school_config):
+    """Build all batch report contexts with a bounded number of DB queries.
+
+    This deliberately lives in the PDF service: the single-student result
+    views and PDF path continue to use build_result_context unchanged.
+    """
+    if not results:
+        return {}
+
+    # Reload the rows with the relationships used by the PDF already loaded.
+    # The route's initial join filters students but does not eager-load them.
+    result_ids = [result.id for result in results]
+    loaded_results = (
+        StudentTermResult.query
+        .options(
+            joinedload(StudentTermResult.student)
+                .joinedload(Student.class_arm)
+                .joinedload(ClassArm.class_level),
+            joinedload(StudentTermResult.class_arm).joinedload(ClassArm.class_level),
+            joinedload(StudentTermResult.term),
+            joinedload(StudentTermResult.session),
+        )
+        .filter(StudentTermResult.id.in_(result_ids))
+        .all()
+    )
+    result_by_id = {result.id: result for result in loaded_results}
+    ordered_results = [result_by_id[result.id] for result in results if result.id in result_by_id]
+    if len(ordered_results) != len(results):
+        raise ValueError("One or more results could not be loaded for batch generation.")
+
+    # A result can refer to its historical class, or (for older rows) the
+    # student's current class. Preserve that existing fallback behaviour.
+    resolved = []
+    arm_ids, student_ids, term_ids, session_ids = set(), set(), set(), set()
+    finalized_class_keys, legacy_class_keys = set(), set()
+    for result in ordered_results:
+        student = result.student
+        arm = result.class_arm or student.class_arm
+        resolved.append((result, student, arm))
+        arm_ids.add(arm.id)
+        student_ids.add(student.id)
+        term_ids.add(result.term_id)
+        session_ids.add(result.session_id)
+        if result.class_arm_id:
+            finalized_class_keys.add((result.class_arm_id, result.term_id, result.session_id))
+        else:
+            legacy_class_keys.add(arm.id)
+
+    ca_max = school_config.ca_max_score if school_config else 40
+    exam_max = school_config.exam_max_score if school_config else 60
+
+    # Load class subjects and subject names once for every class represented.
+    class_subjects = (
+        ClassSubject.query
+        .options(joinedload(ClassSubject.subject))
+        .filter(ClassSubject.class_arm_id.in_(arm_ids))
+        .all()
+    )
+    subjects_by_arm = {arm_id: [] for arm_id in arm_ids}
+    for class_subject in class_subjects:
+        subjects_by_arm.setdefault(class_subject.class_arm_id, []).append(class_subject)
+    for subjects in subjects_by_arm.values():
+        subjects.sort(key=lambda cs: cs.subject.name)
+
+    # Fetch all scores in one query, then index by student/term/session/subject.
+    score_rows = (
+        Score.query
+        .filter(
+            Score.student_id.in_(student_ids),
+            Score.term_id.in_(term_ids),
+            Score.session_id.in_(session_ids),
+        )
+        .all()
+    )
+    scores = {}
+    for score in score_rows:
+        scores[(score.student_id, score.term_id, score.session_id, score.subject_id)] = score
+
+    # The grading scale is also loaded once. One matched band supplies both
+    # the grade and remark, rather than issuing two queries for each subject.
+    grade_bands = GradingScale.query.order_by(GradingScale.min_score.desc()).all()
+
+    def grade_for(score_value):
+        for band in grade_bands:
+            if band.min_score <= score_value:
+                return band
+        return None
+
+    # Count class sizes in grouped queries, retaining the legacy fallback for
+    # results that predate the stored historical class_arm_id.
+    finalized_sizes = {}
+    if finalized_class_keys:
+        rows = (
+            db.session.query(
+                StudentTermResult.class_arm_id,
+                StudentTermResult.term_id,
+                StudentTermResult.session_id,
+                func.count(StudentTermResult.id),
+            )
+            .filter(
+                StudentTermResult.status == "finalized",
+                tuple_(StudentTermResult.class_arm_id,
+                          StudentTermResult.term_id,
+                          StudentTermResult.session_id).in_(list(finalized_class_keys)),
+            )
+            .group_by(
+                StudentTermResult.class_arm_id,
+                StudentTermResult.term_id,
+                StudentTermResult.session_id,
+            )
+            .all()
+        )
+        finalized_sizes = {
+            (arm_id, term_id, session_id): count
+            for arm_id, term_id, session_id, count in rows
+        }
+
+    legacy_sizes = {}
+    if legacy_class_keys:
+        rows = (
+            db.session.query(Student.class_arm_id, func.count(Student.id))
+            .filter(Student.class_arm_id.in_(legacy_class_keys), Student.is_active.is_(True))
+            .group_by(Student.class_arm_id)
+            .all()
+        )
+        legacy_sizes = dict(rows)
+
+    contexts = {}
+    for result, student, arm in resolved:
+        subject_rows = []
+        for class_subject in subjects_by_arm.get(arm.id, []):
+            score = scores.get((student.id, result.term_id, result.session_id, class_subject.subject_id))
+            if score:
+                band = grade_for(score.subject_total)
+                subject_rows.append({
+                    "subject_name": class_subject.subject.name,
+                    "ca1": score.ca1,
+                    "ca2": score.ca2,
+                    "ca3": score.ca3,
+                    "ca_total": score.ca_total,
+                    "exam_score": score.exam_score,
+                    "subject_total": score.subject_total,
+                    "grade": band.grade if band else None,
+                    "remark": band.remark if band else None,
+                })
+            else:
+                subject_rows.append({
+                    "subject_name": class_subject.subject.name,
+                    "ca1": None,
+                    "ca2": None,
+                    "ca3": None,
+                    "ca_total": None,
+                    "exam_score": None,
+                    "subject_total": None,
+                    "grade": None,
+                    "remark": None,
+                })
+
+        if result.class_arm_id:
+            class_size = finalized_sizes.get(
+                (result.class_arm_id, result.term_id, result.session_id), 0
+            )
+        else:
+            class_size = legacy_sizes.get(arm.id, 0)
+
+        contexts[result.id] = {
+            "student": student,
+            "class_arm": arm,
+            "term": result.term,
+            "session": result.session,
+            "result": result,
+            "class_size": class_size,
+            "subject_rows": subject_rows,
+            "ca_max": ca_max,
+            "exam_max": exam_max,
+        }
+
+    return contexts
+
+
 def build_batch_result_pdf(results):
-    """List of StudentTermResult rows (already filtered to one class arm,
-    status == 'finalized', ordered by class_position by the caller) -> one
-    combined PDF, one student's report per page. Calls the same per-student
-    flowable-building logic as build_single_result_pdf so the batch output
-    and single-download output are pixel-identical for the same student."""
+    """Create one combined PDF using bulk-loaded contexts for all students.
+
+    The single-student PDF path remains unchanged; only batch generation uses
+    the optimized loader to avoid per-student/per-subject database queries.
+    """
+    if not results:
+        raise ValueError("At least one finalized result is required.")
 
     school_config = SchoolConfig.query.first()
     ca_max = school_config.ca_max_score if school_config else 40
     exam_max = school_config.exam_max_score if school_config else 60
+    contexts = _build_batch_result_contexts(results, school_config)
+    if len(contexts) != len(results):
+        raise ValueError("Batch result data could not be prepared for every student.")
 
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -260,7 +458,10 @@ def build_batch_result_pdf(results):
     for i, result in enumerate(results):
         if i > 0:
             flowables.append(PageBreak())
-        flowables.extend(_build_result_flowables(result, school_config, ca_max, exam_max))
+        flowables.extend(_build_result_flowables(
+            result, school_config, ca_max, exam_max,
+            context=contexts.get(result.id),
+        ))
 
     doc.build(flowables)
     buffer.seek(0)
